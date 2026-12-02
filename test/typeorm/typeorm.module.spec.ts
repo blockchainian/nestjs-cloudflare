@@ -1,11 +1,13 @@
 import 'reflect-metadata';
 
+import { type DynamicModule } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { DataSource } from 'typeorm';
 import { describe, expect, it } from 'vitest';
 
 import {
   CloudflareTypeOrmModule,
+  CloudflareTypeOrmScope,
   type ConnectionPool,
   SnakeNamingStrategy,
 } from '../../src/typeorm/index.js';
@@ -112,6 +114,137 @@ describe('CloudflareTypeOrmModule', () => {
       expect(releases).toBe(1);
     } finally {
       await runner.release();
+      await app.close();
+    }
+  });
+
+  it('creates and closes pools via forRootAsync and poolFactory without loading pg', async () => {
+    const events: string[] = [];
+
+    const configModule: DynamicModule = {
+      module: class ConfigModule {},
+      providers: [
+        { provide: 'POOL_CONFIG', useValue: { binding: 'DATABASE' } },
+      ],
+      exports: ['POOL_CONFIG'],
+    };
+
+    const app = await NestFactory.createApplicationContext(
+      CloudflareTypeOrmModule.forRootAsync<{ DATABASE: Hyperdrive }>({
+        imports: [configModule],
+        inject: ['POOL_CONFIG'],
+        useFactory: (config: { binding: string }) => ({
+          hyperdrive: config.binding as 'DATABASE',
+          poolFactory: connectionString => {
+            events.push(`create:${connectionString}`);
+
+            return {
+              connect(callback) {
+                callback(
+                  undefined,
+                  {
+                    async query() {
+                      return {
+                        command: 'SELECT',
+                        rows: [{ value: 99 }],
+                        rowCount: 1,
+                      };
+                    },
+                  },
+                  () => undefined,
+                );
+              },
+              end() {
+                events.push('end');
+              },
+            };
+          },
+        }),
+      }),
+      { abortOnError: false, logger: false },
+    );
+
+    const dataSource = app.get(DataSource);
+    const scope = app.get(CloudflareTypeOrmScope);
+
+    try {
+      const result = await scope.run(
+        async () => {
+          const runner = dataSource.createQueryRunner();
+
+          try {
+            return await runner.query('SELECT 99 AS value');
+          } finally {
+            await runner.release();
+          }
+        },
+        {
+          env: {
+            DATABASE: {
+              connectionString: 'postgres://hyperdrive.test/db',
+            } as Hyperdrive,
+          },
+        },
+      );
+
+      expect(result).toEqual([{ value: 99 }]);
+      expect(events).toEqual(['create:postgres://hyperdrive.test/db', 'end']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('reuses an outer caller-owned test pool on isolated: true when Hyperdrive is absent', async () => {
+    let ended = 0;
+
+    const callerPool = {
+      connect(callback: Parameters<ConnectionPool['connect']>[0]) {
+        callback(
+          undefined,
+          {
+            async query() {
+              return { command: 'SELECT', rows: [{ ok: true }], rowCount: 1 };
+            },
+          },
+          () => undefined,
+        );
+      },
+      end() {
+        ended++;
+      },
+    };
+
+    const app = await NestFactory.createApplicationContext(
+      CloudflareTypeOrmModule.forRoot<{ DATABASE?: Hyperdrive }>({
+        hyperdrive: 'DATABASE',
+      }),
+      { abortOnError: false, logger: false },
+    );
+
+    const dataSource = app.get(DataSource);
+    const scope = app.get(CloudflareTypeOrmScope);
+
+    try {
+      const rows = await scope.run(
+        () =>
+          scope.run(
+            async () => {
+              const runner = dataSource.createQueryRunner();
+
+              try {
+                return await runner.query('SELECT true AS ok');
+              } finally {
+                await runner.release();
+              }
+            },
+            { isolated: true },
+          ),
+        { connectionPool: callerPool },
+      );
+
+      expect(rows).toEqual([{ ok: true }]);
+      expect(ended).toBe(0);
+    } finally {
       await app.close();
     }
   });

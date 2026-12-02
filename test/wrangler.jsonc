@@ -27,6 +27,11 @@
       { "name": "PARSER_ROOM", "class_name": "ParserRoom" },
       { "name": "GATEWAY_ROOM", "class_name": "GatewayRoom" },
       { "name": "SECOND_GATEWAY_ROOM", "class_name": "GatewayRoom" },
+      {
+        "name": "TYPEORM_HIBERNATING",
+        "class_name": "TypeOrmHibernatingRoom",
+      },
+      { "name": "TYPEORM_ACTIVE", "class_name": "TypeOrmActiveRoom" },
     ],
   },
   "migrations": [
@@ -53,6 +58,8 @@
         "HibernatingScopeRoom",
         "ActiveScopeRoom",
         "UpstreamRoom",
+        "TypeOrmHibernatingRoom",
+        "TypeOrmActiveRoom",
       ],
     },
   ],

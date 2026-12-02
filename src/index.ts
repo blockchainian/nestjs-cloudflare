@@ -1,6 +1,6 @@
 export { getBindingToken } from './bindings/get-binding-token.js';
 export { CloudflareModule } from './cloudflare.module.js';
-export { CLOUDFLARE_ENV } from './constants.js';
+export { CLOUDFLARE_ENV, CLOUDFLARE_EVENT_SCOPES } from './constants.js';
 export { InjectBinding } from './decorators/inject-binding.decorator.js';
 export { DurableObjectContextIdStrategy } from './durable-objects/context.js';
 export { getDurableObjectContextId } from './durable-objects/context.js';
@@ -9,4 +9,6 @@ export type { CloudflareWorker } from './interfaces/worker.interface.js';
 export type { CloudflareWorkerOptions } from './interfaces/worker-options.interface.js';
 export type { CloudflareWorkerWebSocketRoute } from './interfaces/worker-options.interface.js';
 export { createWorker } from './worker/create-worker.js';
+export type { CloudflareEventScope } from './worker/event-scope.js';
+export { runWithEventScopes } from './worker/event-scope.js';
 export { CloudflareRequestContext } from './worker/request-context.js';

@@ -1,22 +1,26 @@
-import type { InjectionToken } from '@nestjs/common';
+import type { INestApplicationContext, InjectionToken } from '@nestjs/common';
 
 import {
   attachDurableObjectContext,
   resolveForDurableObject,
 } from '../durable-objects/context.js';
 import { CloudflareDurableObjectHost } from '../durable-objects/host.js';
+import { runWithEventScopes } from '../worker/event-scope.js';
 import { completeWebSocketClose } from './close-handshake.js';
 import type { CloudflareWebSocketContext } from './context.js';
 import type { CloudflareWebSocketGatewayOptions } from './interfaces/gateway-options.interface.js';
 import { InvalidWebSocketMessageException } from './invalid-message.exception.js';
 
+type IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
+
 /** Hosts Nest gateways with the non-hibernating WebSocket API. */
 export abstract class CloudflareWebSocketGatewayDurableObject<
   Env = Cloudflare.Env,
 > extends CloudflareDurableObjectHost<Env> {
-  private readonly ready: Promise<void>;
+  private readonly ready: Promise<INestApplicationContext>;
   private readonly sockets = new Set<WebSocket>();
   private readonly options: CloudflareWebSocketGatewayOptions;
+  private app: INestApplicationContext | undefined;
 
   protected constructor(
     ctx: DurableObjectState,
@@ -32,7 +36,8 @@ export abstract class CloudflareWebSocketGatewayDurableObject<
       }
     }
 
-    this.ready = options.getApplication().then(() => {
+    this.ready = options.getApplication().then(app => {
+      this.app = app;
       const firstPath = options.paths[0];
 
       if (firstPath) {
@@ -40,6 +45,8 @@ export abstract class CloudflareWebSocketGatewayDurableObject<
           options.adapter.registerPathAlias(path, firstPath);
         }
       }
+
+      return app;
     });
   }
 
@@ -54,60 +61,100 @@ export abstract class CloudflareWebSocketGatewayDurableObject<
 
   /** Accepts a matching upgrade with server.accept(). */
   public async fetch(request: Request): Promise<Response> {
-    await this.ready;
+    const app = await this.ready;
 
-    const path = new URL(request.url).pathname;
+    return runWithEventScopes(
+      app,
+      {
+        request: request as IncomingRequest,
+        env: this.env,
+        ctx: this.ctx,
+      },
+      () => {
+        const path = new URL(request.url).pathname;
 
-    const isUpgrade =
-      request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
+        const isUpgrade =
+          request.headers.get('Upgrade')?.toLowerCase() === 'websocket';
 
-    if (!isUpgrade) {
-      return this.nonWebSocketFetch(request);
-    }
+        if (!isUpgrade) {
+          return this.nonWebSocketFetch(request);
+        }
 
-    if (request.method !== 'GET' || !this.options.paths.includes(path)) {
-      return new Response('Not found', { status: 404 });
-    }
+        if (request.method !== 'GET' || !this.options.paths.includes(path)) {
+          return new Response('Not found', { status: 404 });
+        }
 
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+        const pair = new WebSocketPair();
 
-    server.accept();
+        const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
 
-    const context: CloudflareWebSocketContext<Env, this> = {
-      ctx: this.ctx,
-      env: this.env,
-      object: this,
-      storage: this.ctx.storage,
-      sockets: this.sockets,
-    };
+        server.accept();
 
-    this.sockets.add(server);
+        const context: CloudflareWebSocketContext<Env, this> = {
+          ctx: this.ctx,
+          env: this.env,
+          object: this,
+          storage: this.ctx.storage,
+          sockets: this.sockets,
+        };
 
-    attachDurableObjectContext(server, this.ctx);
-    this.options.adapter.connect(path, server, request, context);
+        this.sockets.add(server);
 
-    server.addEventListener('message', event => {
-      void this.handleMessage(server, event.data);
-    });
+        attachDurableObjectContext(server, this.ctx);
+        this.options.adapter.connect(path, server, request, context);
 
-    server.addEventListener('close', event => {
-      this.sockets.delete(server);
+        server.addEventListener('message', event => {
+          void this.handleMessage(server, event.data);
+        });
 
-      try {
-        completeWebSocketClose(server, event.code, event.reason);
-      } finally {
-        this.options.adapter.disconnect(server, event.reason);
-      }
-    });
+        server.addEventListener('close', event => {
+          this.sockets.delete(server);
 
-    server.addEventListener('error', event => {
-      this.sockets.delete(server);
-      this.options.adapter.error(server, event);
-      this.options.adapter.disconnect(server);
-    });
+          const runClose = () => {
+            try {
+              completeWebSocketClose(server, event.code, event.reason);
+            } finally {
+              this.options.adapter.disconnect(server, event.reason);
+            }
+          };
 
-    return new Response(null, { status: 101, webSocket: client });
+          const cachedApp = this.app;
+
+          if (cachedApp) {
+            void runWithEventScopes(
+              cachedApp,
+              { env: this.env, ctx: this.ctx },
+              runClose,
+            ).catch(error => this.options.adapter.error(server, error));
+          } else {
+            runClose();
+          }
+        });
+
+        server.addEventListener('error', event => {
+          this.sockets.delete(server);
+
+          const runError = () => {
+            this.options.adapter.error(server, event);
+            this.options.adapter.disconnect(server);
+          };
+
+          const cachedApp = this.app;
+
+          if (cachedApp) {
+            void runWithEventScopes(
+              cachedApp,
+              { env: this.env, ctx: this.ctx },
+              runError,
+            ).catch(() => undefined);
+          } else {
+            runError();
+          }
+        });
+
+        return new Response(null, { status: 101, webSocket: client });
+      },
+    );
   }
 
   /** Handles requests that are not WebSocket upgrades. */
@@ -119,16 +166,24 @@ export abstract class CloudflareWebSocketGatewayDurableObject<
     socket: WebSocket,
     data: string | ArrayBuffer,
   ): Promise<void> {
-    try {
-      await this.options.adapter.message(socket, data);
-    } catch (error) {
-      if (error instanceof InvalidWebSocketMessageException) {
-        socket.close(1007, error.message);
+    const app = this.app ?? (await this.ready);
 
-        return;
-      }
+    await runWithEventScopes(
+      app,
+      { env: this.env, ctx: this.ctx },
+      async () => {
+        try {
+          await this.options.adapter.message(socket, data);
+        } catch (error) {
+          if (error instanceof InvalidWebSocketMessageException) {
+            socket.close(1007, error.message);
 
-      this.options.adapter.error(socket, error);
-    }
+            return;
+          }
+
+          this.options.adapter.error(socket, error);
+        }
+      },
+    );
   }
 }

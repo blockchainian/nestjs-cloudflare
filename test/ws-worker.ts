@@ -1,5 +1,7 @@
 import 'reflect-metadata';
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import {
   type CanActivate,
   type ExecutionContext as NestExecutionContext,
@@ -18,12 +20,43 @@ import {
 import { of } from 'rxjs';
 
 import {
+  CLOUDFLARE_EVENT_SCOPES,
+  type CloudflareEventScope,
+} from '../src/index.js';
+import {
   CloudflareWebSocketAdapter,
   CloudflareWebSocketDurableObject,
   CloudflareWebSocketGatewayDurableObject,
   getCloudflareWebSocketContext,
   InvalidWebSocketMessageException,
 } from '../src/websockets/index.js';
+
+@Injectable()
+class MessageScopeTracker implements CloudflareEventScope {
+  private readonly storage = new AsyncLocalStorage<{
+    id: number;
+    closed: boolean;
+  }>();
+
+  private nextId = 0;
+
+  public async run<T>(
+    _context: unknown,
+    callback: () => Promise<T> | T,
+  ): Promise<T> {
+    const scope = { id: ++this.nextId, closed: false };
+
+    try {
+      return await this.storage.run(scope, callback);
+    } finally {
+      scope.closed = true;
+    }
+  }
+
+  public current() {
+    return this.storage.getStore();
+  }
+}
 
 @Injectable()
 class AuthenticationState {
@@ -74,7 +107,10 @@ class MessageGuard implements CanActivate {
 
 @WebSocketGateway({ path: '/chat' })
 class EchoGateway {
-  constructor(private readonly echo: EchoService) {}
+  constructor(
+    private readonly echo: EchoService,
+    private readonly scopeTracker: MessageScopeTracker,
+  ) {}
 
   @SubscribeMessage('authenticate')
   public async authenticate(@ConnectedSocket() socket: WebSocket) {
@@ -112,6 +148,26 @@ class EchoGateway {
     throw new WsException('Rejected by Nest');
   }
 
+  @SubscribeMessage('scope')
+  public async scope(@MessageBody() label: string) {
+    const before = this.scopeTracker.current();
+
+    await Promise.resolve();
+
+    const after = this.scopeTracker.current();
+
+    return {
+      event: 'scope',
+      data: {
+        label,
+        beforeId: before?.id ?? null,
+        beforeClosed: before?.closed ?? null,
+        afterId: after?.id ?? null,
+        afterClosed: after?.closed ?? null,
+      },
+    };
+  }
+
   public handleDisconnect() {
     this.echo.disconnects++;
   }
@@ -119,7 +175,13 @@ class EchoGateway {
 
 async function bootstrap(adapter: CloudflareWebSocketAdapter) {
   const module = await Test.createTestingModule({
-    providers: [EchoGateway, EchoService, MessageGuard],
+    providers: [
+      EchoGateway,
+      EchoService,
+      MessageGuard,
+      MessageScopeTracker,
+      { provide: CLOUDFLARE_EVENT_SCOPES, useExisting: MessageScopeTracker },
+    ],
   }).compile();
 
   const app = module.createNestApplication();
@@ -217,7 +279,10 @@ export class ParserRoom extends CloudflareWebSocketDurableObject {
 
 @WebSocketGateway({ path: '/ws' })
 class MultiPathGateway {
-  constructor(private readonly authentication: AuthenticationState) {}
+  constructor(
+    private readonly authentication: AuthenticationState,
+    private readonly scopeTracker: MessageScopeTracker,
+  ) {}
 
   @SubscribeMessage('authenticate')
   public async authenticate(@ConnectedSocket() socket: WebSocket) {
@@ -254,11 +319,36 @@ class MultiPathGateway {
 
     return { event: 'state', data: context.storage === context.ctx.storage };
   }
+
+  @SubscribeMessage('scope')
+  public async scope(@MessageBody() label: string) {
+    const before = this.scopeTracker.current();
+
+    await Promise.resolve();
+
+    const after = this.scopeTracker.current();
+
+    return {
+      event: 'scope',
+      data: {
+        label,
+        beforeId: before?.id ?? null,
+        beforeClosed: before?.closed ?? null,
+        afterId: after?.id ?? null,
+        afterClosed: after?.closed ?? null,
+      },
+    };
+  }
 }
 
 async function bootstrapMultiPath(adapter: CloudflareWebSocketAdapter) {
   const module = await Test.createTestingModule({
-    providers: [MultiPathGateway, AuthenticationState],
+    providers: [
+      MultiPathGateway,
+      AuthenticationState,
+      MessageScopeTracker,
+      { provide: CLOUDFLARE_EVENT_SCOPES, useExisting: MessageScopeTracker },
+    ],
   }).compile();
 
   const app = module.createNestApplication();
@@ -329,9 +419,9 @@ export default {
   },
 };
 
-export {
-  ActiveScopeRoom,
-  HibernatingScopeRoom,
-  NativeScopeRoom,
-  UpstreamRoom,
-} from './durable-scope-worker.js';
+export { ActiveScopeRoom } from './durable-scope-worker.js';
+export { HibernatingScopeRoom } from './durable-scope-worker.js';
+export { NativeScopeRoom } from './durable-scope-worker.js';
+export { UpstreamRoom } from './durable-scope-worker.js';
+export { TypeOrmActiveRoom } from './typeorm/durable-scope-rooms.js';
+export { TypeOrmHibernatingRoom } from './typeorm/durable-scope-rooms.js';

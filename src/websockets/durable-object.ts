@@ -1,13 +1,16 @@
-import type { InjectionToken } from '@nestjs/common';
+import type { INestApplication, InjectionToken } from '@nestjs/common';
 
 import {
   attachDurableObjectContext,
   resolveForDurableObject,
 } from '../durable-objects/context.js';
 import { CloudflareDurableObjectHost } from '../durable-objects/host.js';
+import { runWithEventScopes } from '../worker/event-scope.js';
 import { completeWebSocketClose } from './close-handshake.js';
 import type { CloudflareWebSocketDurableObjectOptions } from './interfaces/durable-object-options.interface.js';
 import { InvalidWebSocketMessageException } from './invalid-message.exception.js';
+
+type IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
 
 /**
  * Hosts a Nest gateway using the Durable Object WebSocket Hibernation API.
@@ -17,7 +20,7 @@ import { InvalidWebSocketMessageException } from './invalid-message.exception.js
 export abstract class CloudflareWebSocketDurableObject<
   Env = Cloudflare.Env,
 > extends CloudflareDurableObjectHost<Env> {
-  private readonly ready: Promise<void>;
+  private readonly ready: Promise<INestApplication>;
   private readonly tag: string;
 
   constructor(
@@ -31,12 +34,14 @@ export abstract class CloudflareWebSocketDurableObject<
     this.tag = tag;
 
     this.ready = (async () => {
-      await options.getApplication();
+      const app = await options.getApplication();
 
       for (const socket of ctx.getWebSockets(tag)) {
         attachDurableObjectContext(socket, ctx);
         options.adapter.connect(options.path, socket);
       }
+
+      return app;
     })();
   }
 
@@ -51,23 +56,33 @@ export abstract class CloudflareWebSocketDurableObject<
 
   /** Accepts upgrades and registers connections for hibernation. */
   public async fetch(request: Request): Promise<Response> {
-    await this.ready;
+    const app = await this.ready;
 
-    if (new URL(request.url).pathname !== this.options.path) {
-      return new Response('Not found', { status: 404 });
-    }
+    return runWithEventScopes(
+      app,
+      {
+        request: request as IncomingRequest,
+        env: this.env,
+        ctx: this.ctx,
+      },
+      () => {
+        if (new URL(request.url).pathname !== this.options.path) {
+          return new Response('Not found', { status: 404 });
+        }
 
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return new Response('WebSocket upgrade required', { status: 426 });
-    }
+        if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+          return new Response('WebSocket upgrade required', { status: 426 });
+        }
 
-    const pair = new WebSocketPair();
+        const pair = new WebSocketPair();
 
-    this.ctx.acceptWebSocket(pair[1], [this.tag]);
-    attachDurableObjectContext(pair[1], this.ctx);
-    this.options.adapter.connect(this.options.path, pair[1], request);
+        this.ctx.acceptWebSocket(pair[1], [this.tag]);
+        attachDurableObjectContext(pair[1], this.ctx);
+        this.options.adapter.connect(this.options.path, pair[1], request);
 
-    return new Response(null, { status: 101, webSocket: pair[0] });
+        return new Response(null, { status: 101, webSocket: pair[0] });
+      },
+    );
   }
 
   /** Waits for Nest startup and gateway message handling. */
@@ -75,19 +90,25 @@ export abstract class CloudflareWebSocketDurableObject<
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    await this.ready;
+    const app = await this.ready;
 
-    try {
-      await this.options.adapter.message(socket, message);
-    } catch (error) {
-      if (error instanceof InvalidWebSocketMessageException) {
-        socket.close(1007, error.message);
+    await runWithEventScopes(
+      app,
+      { env: this.env, ctx: this.ctx },
+      async () => {
+        try {
+          await this.options.adapter.message(socket, message);
+        } catch (error) {
+          if (error instanceof InvalidWebSocketMessageException) {
+            socket.close(1007, error.message);
 
-        return;
-      }
+            return;
+          }
 
-      this.options.adapter.error(socket, error);
-    }
+          this.options.adapter.error(socket, error);
+        }
+      },
+    );
   }
 
   /** Completes the close handshake and dispatches disconnection hooks. */
@@ -97,13 +118,15 @@ export abstract class CloudflareWebSocketDurableObject<
     reason: string,
     _wasClean: boolean,
   ): Promise<void> {
-    await this.ready;
+    const app = await this.ready;
 
-    try {
-      completeWebSocketClose(socket, code, reason);
-    } finally {
-      this.options.adapter.disconnect(socket, reason);
-    }
+    await runWithEventScopes(app, { env: this.env, ctx: this.ctx }, () => {
+      try {
+        completeWebSocketClose(socket, code, reason);
+      } finally {
+        this.options.adapter.disconnect(socket, reason);
+      }
+    });
   }
 
   /** Reports terminal socket errors and dispatches disconnection hooks. */
@@ -111,11 +134,13 @@ export abstract class CloudflareWebSocketDurableObject<
     socket: WebSocket,
     error: unknown,
   ): Promise<void> {
-    await this.ready;
+    const app = await this.ready;
 
-    // Terminal sockets may already be absent from getWebSockets() on wakeup.
-    this.options.adapter.connect(this.options.path, socket);
-    this.options.adapter.error(socket, error);
-    this.options.adapter.disconnect(socket);
+    await runWithEventScopes(app, { env: this.env, ctx: this.ctx }, () => {
+      // Terminal sockets may already be absent from getWebSockets() on wakeup.
+      this.options.adapter.connect(this.options.path, socket);
+      this.options.adapter.error(socket, error);
+      this.options.adapter.disconnect(socket);
+    });
   }
 }
