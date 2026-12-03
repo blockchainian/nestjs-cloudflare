@@ -50,8 +50,8 @@ async function connect(binding: string, name: string, path: string) {
   return { socket, stub };
 }
 
-function send(socket: WebSocket, event: string) {
-  socket.send(JSON.stringify({ event }));
+function send(socket: WebSocket, event: string, data?: unknown) {
+  socket.send(JSON.stringify({ event, data }));
 }
 
 describe.each([
@@ -113,6 +113,56 @@ describe.each([
       await first.stub.release();
       first.socket.close();
       second.socket.close();
+    }
+  });
+
+  it('should isolate AsyncLocalStorage event scopes across queued messages when maxConcurrentMessages is 1', async () => {
+    const { socket, stub } = await connect(binding, 'serial-scope-room', path);
+    const started = frames(socket, 1);
+
+    try {
+      send(socket, 'authenticate');
+      await started;
+
+      const responses = frames(socket, 3);
+
+      send(socket, 'scope', 'first');
+      send(socket, 'scope', 'second');
+
+      await stub.release();
+
+      const parsed = (await responses).map(
+        frame =>
+          JSON.parse(frame) as {
+            event: string;
+            data?: Record<string, unknown>;
+          },
+      );
+
+      expect(parsed[0]).toEqual({ event: 'authenticated' });
+
+      const firstScope = parsed[1]?.data;
+      const secondScope = parsed[2]?.data;
+
+      expect(firstScope).toMatchObject({
+        label: 'first',
+        beforeClosed: false,
+        afterClosed: false,
+      });
+
+      expect(secondScope).toMatchObject({
+        label: 'second',
+        beforeClosed: false,
+        afterClosed: false,
+      });
+
+      expect(firstScope?.beforeId).toEqual(expect.any(Number));
+      expect(secondScope?.beforeId).toEqual(expect.any(Number));
+      expect(secondScope?.beforeId).not.toBe(firstScope?.beforeId);
+      expect(secondScope?.afterId).toBe(secondScope?.beforeId);
+    } finally {
+      await stub.release();
+      socket.close();
     }
   });
 });

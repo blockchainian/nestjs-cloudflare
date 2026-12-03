@@ -2,7 +2,7 @@ import type { INestApplicationContext } from '@nestjs/common';
 import type { ReadPacket, WritePacket } from '@nestjs/microservices';
 import { DurableObject } from 'cloudflare:workers';
 
-import { CloudflareRequestContext } from '../worker/request-context.js';
+import { runWithEventScopes } from '../worker/event-scope.js';
 import type { CloudflareDurableObjectOptions } from './interfaces/server-options.interface.js';
 import {
   createTransportControllerInitializer,
@@ -80,8 +80,7 @@ export abstract class CloudflareDurableObjectHost<
 
   private async run<T>(callback: () => Promise<T>): Promise<T> {
     const app = await (this.transportApplication ??= this.initialize());
-    const context = app.get(CloudflareRequestContext);
 
-    return context.run({ env: this.env, ctx: this.ctx }, callback);
+    return runWithEventScopes(app, { env: this.env, ctx: this.ctx }, callback);
   }
 }

@@ -72,15 +72,34 @@ Install `@nestjs/schedule` and import `CloudflareScheduleModule.forRoot()` from 
 
 Register the handler as a singleton provider. Match its five-field expression in Wrangler's `triggers.crons`. Workers cron triggers use UTC.
 
+Use `@Cron('0 8 * * *')` for static schedules, or `@CloudflareCron<Env>(env => ...)` from `nestjs-cloudflare/schedule` when the expression depends on environment bindings or differs across environments:
+
 ```ts
+import { Cron } from '@nestjs/schedule';
+import {
+  CloudflareCron,
+  CloudflareScheduleModule,
+  CloudflareSchedulerRegistry,
+} from 'nestjs-cloudflare/schedule';
+
 @Injectable()
 class DigestJob {
   @Cron('0 8 * * *')
   run(event: ScheduledController) {
     console.log('Running digest', event.cron);
   }
+
+  @CloudflareCron<Env>(
+    env => (env.ENVIRONMENT === 'staging' ? '4 * * * *' : '4-59/5 * * * *'),
+    { name: 'sync-feed' },
+  )
+  syncFeed(event: ScheduledController) {
+    console.log('Syncing feed', event.cron);
+  }
 }
 ```
+
+Pass module-level `enabled` or per-job `jobs` overrides to `CloudflareScheduleModule.forRoot()` or `CloudflareScheduleModule.forRootAsync()`. Returning `false` from `enabled` skips scheduled dispatch silently without invoking `fallback.scheduled` or logging an unmatched-cron warning. Inject `CloudflareSchedulerRegistry` to inspect, add, update, enable, disable, or delete cron jobs at runtime.
 
 ## Queues
 
@@ -244,7 +263,7 @@ Use `getDurableObjectContextId(ctx)` for direct Nest context resolution. See the
 
 ## TypeORM
 
-Install `@nestjs/typeorm@12`, `typeorm@1`, and `pg@8`. Use `nestjs-cloudflare/typeorm` to share a Postgres DataSource across the application while each event supplies its own scoped connection pool. Create the pool in the event and close it after the event's database work finishes.
+Install `@nestjs/typeorm@12`, `typeorm@1`, and `pg@8`. Use `nestjs-cloudflare/typeorm` to share a Postgres DataSource across the application while each event creates and closes its own scoped connection pool automatically.
 
 ### Wrangler configuration
 
@@ -261,18 +280,28 @@ Enable `nodejs_compat` and add these entries to `wrangler.toml`.
 - The `typeorm` alias selects the Node entry with the Postgres driver.
 - The `import.meta.url` define gives Nest TypeORM's `createRequire` a file URL. Repeat it in `[env.<name>.define]` for each named environment.
 
-### Module registration and scoped connection pools
+### Automatic Hyperdrive scopes
+
+Configure `hyperdrive` with your binding name or resolver function in `CloudflareTypeOrmModule.forRoot()` or `forRootAsync()`. `createWorker`, Durable Object hosts, and WebSocket hosts wrap incoming events automatically in `CloudflareTypeOrmScope`, creating a pool lazily on the first SQL query (configurable with `poolCreation: 'eager'`) and closing it via `ctx.waitUntil(pool.end())`.
 
 ```ts
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { CloudflareTypeOrmModule } from 'nestjs-cloudflare/typeorm';
-import { Pool } from 'pg';
-
-const scopedConnectionPools = new AsyncLocalStorage<Pool>();
+import {
+  CloudflareTypeOrmModule,
+  CloudflareTypeOrmScope,
+} from 'nestjs-cloudflare/typeorm';
 
 @Injectable()
 class Accounts {
-  constructor(@InjectRepository(Account) readonly rows: Repository<Account>) {}
+  constructor(
+    @InjectRepository(Account) readonly rows: Repository<Account>,
+    private readonly databaseScope: CloudflareTypeOrmScope,
+  ) {}
+
+  refreshInBackground(ctx: ExecutionContext) {
+    ctx.waitUntil(
+      this.databaseScope.run(() => this.rows.count(), { isolated: true }),
+    );
+  }
 }
 
 @Module({
@@ -284,14 +313,9 @@ class AccountsModule {}
 @Module({
   imports: [
     CloudflareModule.forRoot(),
-    CloudflareTypeOrmModule.forRoot({
-      connectionPool: () => {
-        const scopedConnectionPool = scopedConnectionPools.getStore();
-        if (!scopedConnectionPool) {
-          throw new Error('No scoped connection pool is active');
-        }
-        return scopedConnectionPool;
-      },
+    CloudflareTypeOrmModule.forRoot<Env>({
+      hyperdrive: 'DATABASE',
+      pool: { max: 5 },
       autoLoadEntities: true,
     }),
     AccountsModule,
@@ -299,23 +323,10 @@ class AccountsModule {}
 })
 class AppModule {}
 
-export default createWorker<Env>(() => NestFactory.create(AppModule), {
-  around: {
-    async fetch(_request, env, _ctx, next) {
-      const scopedConnectionPool = new Pool({
-        connectionString: env.DATABASE.connectionString,
-      });
-      try {
-        return await scopedConnectionPools.run(scopedConnectionPool, next);
-      } finally {
-        await scopedConnectionPool.end();
-      }
-    },
-  },
-});
+export default createWorker<Env>(() => NestFactory.create(AppModule));
 ```
 
-Here `Account` is a TypeORM entity and `Env.DATABASE` is a Hyperdrive binding. Set up a scoped connection pool the same way in scheduled and queue handlers that use the database. Apply migrations before starting the Worker. Set `namingStrategy: new SnakeNamingStrategy()` to use snake case for inferred column names. See [TypeORM options](src/typeorm/typeorm.module.ts).
+Use `this.databaseScope.run(callback, { isolated: true })` for `ctx.waitUntil` background tasks so they receive an independent pool that outlives the outer event scope. In unit tests without a Hyperdrive binding, pass `{ connectionPool: testDb.pool }` to `scope.run()`, or pass `connectionPool: () => ...` to `CloudflareTypeOrmModule.forRoot()` to supply a custom scoped pool directly. Set `namingStrategy: new SnakeNamingStrategy()` to use snake case for inferred column names. See [TypeORM options](src/typeorm/interfaces/typeorm-options.interface.ts).
 
 ## Local development
 

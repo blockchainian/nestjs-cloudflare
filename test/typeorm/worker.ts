@@ -2,13 +2,21 @@ import 'reflect-metadata';
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { Injectable, Module } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Inject,
+  Injectable,
+  Module,
+  Param,
+} from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import {
   InjectEntityManager,
   InjectRepository,
   TypeOrmModule,
 } from '@nestjs/typeorm';
+import { CloudflareModule, createWorker } from 'nestjs-cloudflare';
 import { CloudflareTypeOrmModule } from 'nestjs-cloudflare/typeorm';
 import { Pool } from 'pg';
 import {
@@ -75,6 +83,7 @@ class Entries {
 @Module({
   imports: [TypeOrmModule.forFeature([Entry])],
   providers: [Entries],
+  exports: [Entries],
 })
 class EntriesModule {}
 
@@ -97,17 +106,58 @@ class EntriesModule {}
 })
 class AppModule {}
 
+@Controller('auto')
+class AutoEntriesController {
+  constructor(@Inject(Entries) private readonly entries: Entries) {}
+
+  @Get('ready')
+  ready(): string {
+    return 'ready';
+  }
+
+  @Get(':action/:id')
+  async execute(
+    @Param('action') action: string,
+    @Param('id') id: string,
+  ): Promise<{ entry: Entry | null }> {
+    return { entry: await this.entries.execute(action, id) };
+  }
+}
+
+@Module({
+  imports: [
+    CloudflareModule.forRoot(),
+    CloudflareTypeOrmModule.forRoot<Env>({
+      hyperdrive: 'DATABASE',
+      autoLoadEntities: true,
+    }),
+    EntriesModule,
+  ],
+  controllers: [AutoEntriesController],
+})
+class AutoAppModule {}
+
 let application: ReturnType<typeof NestFactory.createApplicationContext>;
 
+const autoWorker = createWorker<Env>(() =>
+  NestFactory.create(AutoAppModule, { abortOnError: false, logger: false }),
+);
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const pathname = new URL(request.url).pathname;
+
+    if (pathname.startsWith('/auto/')) {
+      return autoWorker.fetch(request, env, ctx);
+    }
+
     application ??= NestFactory.createApplicationContext(AppModule, {
       abortOnError: false,
       logger: false,
     });
 
     const app = await application;
-    const [, action, id] = new URL(request.url).pathname.split('/');
+    const [, action, id] = pathname.split('/');
 
     if (action === 'ready') {
       return new Response('ready');

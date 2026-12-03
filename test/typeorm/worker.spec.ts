@@ -126,7 +126,10 @@ describe('TypeORM in a Wrangler-bundled Worker', () => {
         modules: true,
         script: await readFile(join(bundleDirectory, 'worker.js'), 'utf8'),
         compatibilityDate: '2026-08-22',
-        compatibilityFlags: ['nodejs_compat'],
+        compatibilityFlags: [
+          'nodejs_compat',
+          'enable_nodejs_http_server_modules',
+        ],
         hyperdrives: { DATABASE: connectionString },
       }),
     );
@@ -207,5 +210,40 @@ describe('TypeORM in a Wrangler-bundled Worker', () => {
     });
 
     await expect(query('read', 'rolled-back')).resolves.toBeNull();
+  });
+
+  it('creates and closes Hyperdrive pools automatically via createWorker when hyperdrive is configured', async () => {
+    const ready = await miniflare!.dispatchFetch(
+      'https://worker.test/auto/ready',
+    );
+
+    const readyBody = await ready.text();
+
+    expect(ready.status, readyBody).toBe(200);
+    expect(readyBody).toBe('ready');
+
+    const ids = Array.from({ length: 5 }, (_, index) => `auto-${index}`);
+
+    const inserted = await Promise.all(
+      ids.map(async id => {
+        const response = await miniflare!.dispatchFetch(
+          `https://worker.test/auto/insert/${id}`,
+        );
+
+        expect(response.status).toBe(200);
+
+        return ((await response.json()) as { entry: { id: string } | null })
+          .entry;
+      }),
+    );
+
+    expect(inserted).toEqual(ids.map(id => ({ id })));
+
+    const rollbackResponse = await miniflare!.dispatchFetch(
+      'https://worker.test/auto/rollback/auto-rolled-back',
+    );
+
+    expect(rollbackResponse.status).toBe(200);
+    expect(await rollbackResponse.json()).toEqual({ entry: null });
   });
 });

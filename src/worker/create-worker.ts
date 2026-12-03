@@ -9,7 +9,7 @@ import type { CloudflareWorker } from '../interfaces/worker.interface.js';
 import type { CloudflareWorkerOptions } from '../interfaces/worker-options.interface.js';
 import { CLOUDFLARE_QUEUE_TRANSPORT } from '../queue/constants.js';
 import { CRON_EXPLORER } from '../schedule/constants.js';
-import { CloudflareRequestContext } from './request-context.js';
+import { runWithEventScopes } from './event-scope.js';
 import { stripHopByHopHeaders } from './response-headers.js';
 import {
   findWebSocketRoute,
@@ -33,6 +33,7 @@ interface QueueTransport {
 }
 
 interface ScheduledDispatcher {
+  isEnabled?(controller: ScheduledController, env: unknown): boolean;
   dispatch(
     controller: ScheduledController,
     ctx: WorkerExecutionContext,
@@ -108,12 +109,6 @@ export function createWorker<Env = Cloudflare.Env>(
     return application;
   };
 
-  const runWithContext = <T>(
-    app: INestApplication,
-    value: Parameters<CloudflareRequestContext['run']>[0],
-    callback: () => T,
-  ): T => app.get(CloudflareRequestContext).run(value, callback);
-
   const matches = async (request: Request): Promise<boolean> => {
     if (findWebSocketRoute(request, options.websockets)) {
       return true;
@@ -141,15 +136,17 @@ export function createWorker<Env = Cloudflare.Env>(
         const fallback = options.fallback?.fetch;
 
         if (!route.matched && fallback) {
-          return runWithContext(
+          return runWithEventScopes(
             app,
             { request, env, ctx, routeError: route.routeError },
             () => fallback(request, env, ctx),
           );
         }
 
-        const response = await runWithContext(app, { request, env, ctx }, () =>
-          http.fetch!(request, env, ctx),
+        const response = await runWithEventScopes(
+          app,
+          { request, env, ctx },
+          () => http.fetch!(request, env, ctx),
         );
 
         return stripHopByHopHeaders(response);
@@ -174,6 +171,10 @@ export function createWorker<Env = Cloudflare.Env>(
           // The schedule integration is optional for applications without cron handlers.
         }
 
+        if (scheduled?.isEnabled && !scheduled.isEnabled(controller, env)) {
+          return;
+        }
+
         if (scheduled?.dispatchAndWait) {
           if (await scheduled.dispatchAndWait(controller, ctx)) {
             return;
@@ -194,7 +195,7 @@ export function createWorker<Env = Cloudflare.Env>(
       const invoke = async () => {
         const app = await getApplication();
 
-        await runWithContext(app, { env, ctx }, () => dispatch());
+        await runWithEventScopes(app, { env, ctx }, () => dispatch());
       };
 
       const around = options.around?.scheduled;
@@ -255,7 +256,7 @@ export function createWorker<Env = Cloudflare.Env>(
       const invoke = async () => {
         const app = await getApplication();
 
-        await runWithContext(app, { env, ctx }, () => dispatch());
+        await runWithEventScopes(app, { env, ctx }, () => dispatch());
       };
 
       const around = options.around?.queue;

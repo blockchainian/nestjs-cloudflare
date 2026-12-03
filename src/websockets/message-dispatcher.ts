@@ -1,7 +1,10 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { catchError, defer, EMPTY, mergeMap, Subject, tap } from 'rxjs';
 
 interface PendingMessage {
   frame: string | ArrayBuffer;
+  runInSnapshot: <R>(fn: () => R) => R;
   resolve: () => void;
   reject: (error: unknown) => void;
 }
@@ -20,7 +23,9 @@ export class WebSocketMessageDispatcher {
         mergeMap(
           task =>
             defer(() =>
-              this.closed ? Promise.resolve() : handle(task.frame),
+              this.closed
+                ? Promise.resolve()
+                : task.runInSnapshot(() => handle(task.frame)),
             ).pipe(
               tap(() => task.resolve()),
               catchError((error: unknown) => {
@@ -40,8 +45,10 @@ export class WebSocketMessageDispatcher {
       return Promise.resolve();
     }
 
+    const runInSnapshot = AsyncLocalStorage.snapshot();
+
     return new Promise<void>((resolve, reject) => {
-      this.pending.next({ frame, resolve, reject });
+      this.pending.next({ frame, runInSnapshot, resolve, reject });
     });
   }
 

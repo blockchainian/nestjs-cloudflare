@@ -26,8 +26,12 @@ export class CloudflareRequestContext<Env = unknown> {
     return this.storage.run(value, callback);
   }
 
+  public tryGet(): CloudflareRequestContextValue<Env> | undefined {
+    return this.storage.getStore();
+  }
+
   public get(): CloudflareRequestContextValue<Env> {
-    const value = this.storage.getStore();
+    const value = this.tryGet();
 
     if (!value) {
       throw new Error(

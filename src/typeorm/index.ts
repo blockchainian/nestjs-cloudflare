@@ -1,4 +1,12 @@
+export type { BaseTypeOrmOptions } from './interfaces/typeorm-options.interface.js';
+export type { ClosableConnectionPool } from './interfaces/typeorm-options.interface.js';
+export type { CloudflareTypeOrmAsyncOptions } from './interfaces/typeorm-options.interface.js';
+export type { CloudflareTypeOrmScopeRunOptions } from './interfaces/typeorm-options.interface.js';
+export type { Connection } from './interfaces/typeorm-options.interface.js';
+export type { ConnectionPool } from './interfaces/typeorm-options.interface.js';
+export type { HyperdriveResolver } from './interfaces/typeorm-options.interface.js';
+export type { ScopedDataSourceOptions } from './interfaces/typeorm-options.interface.js';
+export type { ScopedPoolOptions } from './interfaces/typeorm-options.interface.js';
 export { SnakeNamingStrategy } from './snake-naming.strategy.js';
-export type { Connection, ConnectionPool } from './typeorm.module.js';
-export type { ScopedDataSourceOptions } from './typeorm.module.js';
 export { CloudflareTypeOrmModule } from './typeorm.module.js';
+export { CloudflareTypeOrmScope } from './typeorm-scope.service.js';
